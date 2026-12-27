@@ -1,109 +1,162 @@
-import hashlib
-import json
-import os
-import time
-from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
+"""TMS client: rate limiting, retries with backoff, pagination, idempotent write-backs."""
+import hashlib, json, logging, random, threading, time
 import httpx
+from . import config, db
 
-DEFAULT_BASE = "https://d2fx6o52qv8n2b.cloudfront.net"
-IST = ZoneInfo("Asia/Kolkata")
+log = logging.getLogger("tms")
 
-class TMSClient:
-    def __init__(self, api_key: str | None = None, base_url: str | None = None, rpm: int = 28):
-        self.base_url = (base_url or os.getenv("TMS_BASE_URL") or DEFAULT_BASE).rstrip("/")
-        self.api_key = api_key or os.getenv("TMS_API_KEY", "")
-        self.min_interval = 60.0 / max(rpm, 1)
-        self._last_req = 0.0
 
-    def _pace(self) -> None:
-        now = time.monotonic()
-        wait = self.min_interval - (now - self._last_req)
-        if wait > 0:
+class TMSError(Exception):
+    def __init__(self, status, body=""):
+        super().__init__(f"TMS {status}: {str(body)[:200]}")
+        self.status, self.body = status, body
+
+
+class RateLimiter:
+    """Token bucket. Shared per API key so every request path respects the 30/min limit."""
+
+    def __init__(self, per_min):
+        self.cap, self.tokens, self.rate = per_min, float(per_min), per_min / 60.0
+        self.t, self.lock = time.monotonic(), threading.Lock()
+
+    def acquire(self):
+        while True:
+            with self.lock:
+                now = time.monotonic()
+                self.tokens = min(self.cap, self.tokens + (now - self.t) * self.rate)
+                self.t = now
+                if self.tokens >= 1:
+                    self.tokens -= 1
+                    return
+                wait = (1 - self.tokens) / self.rate
             time.sleep(wait)
-        self._last_req = time.monotonic()
 
-    def _request(self, method: str, path: str, *, params=None, json_body=None, idem_key: str | None = None, max_attempts: int = 4):
-        headers = {"Authorization": f"Bearer {self.api_key}"}
-        if json_body is not None:
-            headers["Content-Type"] = "application/json"
-        if idem_key:
-            headers["Idempotency-Key"] = idem_key
 
-        last_err = None
-        for attempt in range(max_attempts):
-            self._pace()
+_limiters, _llock = {}, threading.Lock()
+
+
+def limiter_for(key):
+    with _llock:
+        if key not in _limiters:
+            _limiters[key] = RateLimiter(config.TMS_RATE_PER_MIN)
+        return _limiters[key]
+
+
+def items_of(data):
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        for k in ("items", "data", "events", "results", "ndrs", "ndr"):
+            if isinstance(data.get(k), list):
+                return data[k]
+    return []
+
+
+class TMS:
+    def __init__(self, key, base=None):
+        self.key = key
+        self.base = (base or config.TMS_BASE).rstrip("/")
+        self.lim = limiter_for(key)
+        self.http = httpx.Client(timeout=15)
+        self.kid = hashlib.sha256((key or "").encode()).hexdigest()[:8]
+
+    # ---- low level -------------------------------------------------
+    def _sleep(self, attempt):
+        d = min(8.0, config.TMS_BACKOFF * (2 ** attempt))
+        time.sleep(d * (0.5 + random.random() / 2))
+
+    def _req(self, method, path, params=None, body=None, headers=None):
+        h = {"Authorization": f"Bearer {self.key}", **(headers or {})}
+        last = None
+        for attempt in range(config.TMS_RETRIES):
+            self.lim.acquire()
             try:
-                with httpx.Client(timeout=20.0) as client:
-                    resp = client.request(method, f"{self.base_url}{path}", params=params, json=json_body, headers=headers)
-                if resp.status_code == 429:
-                    retry_after = float(resp.headers.get("Retry-After", "2"))
-                    time.sleep(min(max(retry_after, 1.0), 15.0))
-                    continue
-                if resp.status_code >= 500:
-                    time.sleep(min(0.8 * (2 ** attempt), 8.0))
-                    continue
-                data = resp.json() if resp.text else {}
-                if isinstance(data, dict) and "error" in data and resp.status_code == 200:
-                    time.sleep(min(0.8 * (2 ** attempt), 8.0))
-                    continue
-                resp.raise_for_status()
-                return resp.status_code, data
-            except Exception as exc:
-                last_err = exc
-                time.sleep(min(0.8 * (2 ** attempt), 8.0))
-        raise RuntimeError(f"TMS request failed after retries ({method} {path}): {last_err}")
+                r = self.http.request(method, self.base + path, params=params, json=body, headers=h)
+            except httpx.TransportError as e:
+                last = e
+                self._sleep(attempt)
+                continue
+            if r.status_code == 429:
+                try:
+                    wait = float(r.headers.get("Retry-After", "1"))
+                except ValueError:
+                    wait = 1.0
+                time.sleep(min(wait, 30))
+                last = TMSError(429, r.text)
+                continue
+            if r.status_code >= 500:
+                last = TMSError(r.status_code, r.text)
+                self._sleep(attempt)
+                continue
+            if r.status_code >= 400:
+                raise TMSError(r.status_code, r.text)
+            try:
+                return r.json() if r.content else {}
+            except ValueError:
+                return {}
+        raise TMSError(599, f"retries exhausted: {last}")
 
-    def list_ndr(self, status: str = "open", page: int = 1, per_page: int = 50, awb: str | None = None) -> dict:
-        params = {"status": status, "page": page, "per_page": per_page}
-        if awb:
-            params["awb"] = awb
-        _, data = self._request("GET", "/v1/ndr", params=params)
-        return data
+    # ---- reads -----------------------------------------------------
+    def paginate(self, path, params=None, per_page=50, max_pages=500):
+        page = 1
+        while page and page <= max_pages:
+            data = self._req("GET", path, params={**(params or {}), "page": page, "per_page": per_page})
+            yield from items_of(data)
+            page = data.get("next_page") if isinstance(data, dict) else None
 
-    def get_shipment(self, awb: str) -> dict:
-        _, data = self._request("GET", f"/v1/shipments/{awb}")
-        return data
+    def list_ndr(self, status="open"):
+        return list(self.paginate("/v1/ndr", {"status": status}))
 
-    def check_pincode(self, pincode: str) -> dict:
-        _, data = self._request("GET", f"/v1/pincodes/{pincode}")
-        return data
+    def get_ndr(self, awb):
+        evs = [e for e in self.paginate("/v1/ndr", {"awb": awb}) if e.get("awb", awb) == awb]
+        if not evs:
+            raise TMSError(404, f"no NDR for {awb}")
+        open_ = [e for e in evs if str(e.get("status", "open")).lower() == "open"]
+        return (open_ or evs)[-1]
 
-    def create_sandbox_ndr(self, reason_code: str, language: str, customer_name: str) -> dict:
-        _, data = self._request("POST", "/v1/sandbox/ndr", json_body={
-            "reason_code": reason_code,
-            "language": language,
-            "customer_name": customer_name,
-        })
-        return data
+    def shipment(self, awb):
+        return self._req("GET", f"/v1/shipments/{awb}")
 
-    @staticmethod
-    def make_idem_key(awb: str, action: str, payload: dict) -> str:
-        canon = json.dumps({"awb": awb, "action": action, "payload": payload}, sort_keys=True)
-        return "ndr-" + hashlib.sha256(canon.encode()).hexdigest()[:32]
+    def pincode(self, pin):
+        return self._req("GET", f"/v1/pincodes/{pin}")
 
-    @staticmethod
-    def valid_ist_reattempt_date(date_str: str) -> tuple[bool, str]:
+    # ---- idempotent writes ------------------------------------------
+    def write(self, awb, kind, path, body):
+        """Returns (response, cached). Same logical write is never applied twice, even if the
+        TMS applied it but we lost the response: retries reuse the same Idempotency-Key."""
+        payload = db.jdump(body)
+        base = hashlib.sha256(f"{self.kid}|{awb}|{kind}|{payload}".encode()).hexdigest()[:32]
+        latest = db.one("SELECT * FROM actions WHERE awb=? AND kind=? ORDER BY ts DESC, rowid DESC LIMIT 1", (awb, kind))
+        if latest and latest["base"] == base and latest["status"] == "done":
+            return json.loads(latest["response"] or "{}"), True      # already applied, still current
+        if latest and latest["base"] == base:                          # pending/failed: retry same key
+            key = latest["key"]
+        else:                                                          # new or reverting payload: new key
+            seq = db.one("SELECT COUNT(*) c FROM actions WHERE base=?", (base,))["c"]
+            key = base if seq == 0 else f"{base}-{seq}"
+            db.run("INSERT INTO actions(key,base,awb,kind,payload,status,attempts,ts) VALUES(?,?,?,?,?,?,0,?)",
+                   (key, base, awb, kind, payload, "pending", db.now()))
+        db.run("UPDATE actions SET attempts=attempts+1 WHERE key=?", (key,))
         try:
-            target = datetime.strptime(date_str, "%Y-%m-%d").date()
-        except ValueError:
-            return False, "Use YYYY-MM-DD format."
-        today_ist = datetime.now(IST).date()
-        if target < today_ist or target > today_ist + timedelta(days=3):
-            return False, f"Date must be between {today_ist} and {today_ist + timedelta(days=3)} (IST)."
-        if target.weekday() == 6:
-            return False, "Re-attempts cannot be scheduled on Sunday."
-        return True, "ok"
+            resp = self._req("POST", path, body=body, headers={"Idempotency-Key": key})
+        except TMSError as e:
+            db.run("UPDATE actions SET status='failed', response=? WHERE key=?", (str(e), key))
+            raise
+        db.run("UPDATE actions SET status='done', response=?, ts=? WHERE key=?", (db.jdump(resp), db.now(), key))
+        return resp, False
 
-    def write_action(self, awb: str, action: str, payload: dict, idem_key: str | None = None) -> tuple[int, dict]:
-        path_map = {
-            "reattempt": f"/v1/shipments/{awb}/reattempt",
-            "address": f"/v1/shipments/{awb}/address",
-            "payment-mode": f"/v1/shipments/{awb}/payment-mode",
-            "rto": f"/v1/shipments/{awb}/rto",
-            "opt-out": f"/v1/shipments/{awb}/opt-out",
-        }
-        if action not in path_map:
-            raise ValueError(f"Unsupported TMS action: {action}")
-        key = idem_key or self.make_idem_key(awb, action, payload)
-        return self._request("POST", path_map[action], json_body=payload, idem_key=key)
+    def reattempt(self, awb, date, slot, note=""):
+        return self.write(awb, "reattempt", f"/v1/shipments/{awb}/reattempt", {"date": date, "slot": slot, "note": note})
+
+    def address(self, awb, line1, landmark, city, pincode):
+        return self.write(awb, "address", f"/v1/shipments/{awb}/address",
+                          {"line1": line1, "landmark": landmark, "city": city, "pincode": pincode})
+
+    def prepaid(self, awb):
+        return self.write(awb, "payment", f"/v1/shipments/{awb}/payment-mode", {"mode": "prepaid"})
+
+    def rto(self, awb, reason):
+        return self.write(awb, "rto", f"/v1/shipments/{awb}/rto", {"reason": reason})
+
+    def opt_out(self, awb):
+        return self.write(awb, "optout", f"/v1/shipments/{awb}/opt-out", {})

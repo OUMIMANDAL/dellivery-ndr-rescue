@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NDR Rescue · Ops console</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--ink:#14181f;--mut:#6b7380;--line:#e3e6eb;--acc:#2457d6;--ok:#16794c;--warn:#b25e09;--bad:#b42318}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1318;--card:#171c23;--ink:#e8ebf0;--mut:#8b94a3;--line:#262d38;--acc:#6e97ff;--ok:#4cc38a;--warn:#f0a24a;--bad:#ff7a70}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px system-ui,sans-serif}
+header{display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line);background:var(--card)}
+h1{font-size:16px;margin:0 12px 0 0}
+#metrics{display:flex;flex-wrap:wrap;gap:8px;padding:12px 16px}
+.k{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px 12px;min-width:110px}.k b{display:block;font-size:20px}.k span{color:var(--mut);font-size:12px}
+main{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px;padding:0 16px 16px}
+@media (max-width:900px){main{grid-template-columns:1fr}}
+.panel{background:var(--card);border:1px solid var(--line);border-radius:8px;overflow:hidden;min-height:200px}
+select,input,button,textarea{font:inherit;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink)}
+button{cursor:pointer}button.p{background:var(--acc);color:#fff;border-color:var(--acc)}button.d{color:var(--bad)}
+#list{max-height:70vh;overflow:auto}
+.row{display:grid;grid-template-columns:1fr auto;gap:2px 8px;padding:9px 12px;border-bottom:1px solid var(--line);cursor:pointer}
+.row:hover,.row.sel{background:color-mix(in srgb,var(--acc) 10%,transparent)}
+.row small{color:var(--mut)}.tag{font-size:11px;padding:1px 7px;border-radius:9px;border:1px solid var(--line);white-space:nowrap}
+.ok{color:var(--ok)}.warn{color:var(--warn)}.bad{color:var(--bad)}
+#detail{padding:12px;display:none}#detail h2{margin:0 0 4px;font-size:15px}
+.bar{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0}
+.msg{margin:4px 0;padding:6px 9px;border-radius:8px;max-width:88%;white-space:pre-wrap;background:var(--bg)}
+.msg.customer{margin-left:auto;background:color-mix(in srgb,var(--ok) 18%,transparent)}.msg.human{background:color-mix(in srgb,var(--acc) 18%,transparent)}
+.msg small{display:block;color:var(--mut);font-size:11px}
+#tl{margin-top:10px;border-top:1px solid var(--line);padding-top:8px;font-size:12px;color:var(--mut);max-height:220px;overflow:auto}
+#tl div{padding:2px 0}#tl b{color:var(--ink)}
+.send{display:flex;gap:6px;margin-top:8px}.send input{flex:1}
+</style></head><body>
+<header><h1>NDR Rescue · Ops console</h1>
+<select id="fs"><option value="">All states</option><option>active</option><option>done</option><option>closed</option><option>escalated</option><option>opted_out</option></select>
+<select id="fr"><option value="">All reasons</option><option>CUSTOMER_NOT_REACHABLE</option><option>ADDRESS_ISSUE</option><option>FUTURE_DELIVERY_REQUESTED</option><option>CUSTOMER_REFUSED</option><option>COD_NOT_READY</option></select>
+<select id="ff"><option value="">Any flag</option><option value="needs_ops">Needs ops</option><option value="tms_write_failed">TMS write failed</option></select>
+<input id="fq" placeholder="Search AWB / name">
+<button id="demo" class="p">+ Demo NDR</button><button id="pull">Pull 20 open NDRs</button></header>
+<div id="metrics"></div>
+<main><section class="panel"><div id="list"></div></section>
+<section class="panel"><div id="detail"></div><div id="empty" style="padding:16px;color:var(--mut)">Select a conversation.</div></section></main>
+<script>
+const TOKEN = new URLSearchParams(location.search).get('token') || '';
+const H = {'Content-Type':'application/json','x-console-token':TOKEN};
+const api = (p,o={}) => fetch(p,{headers:H,...o}).then(r=>r.ok?r.json():Promise.reject(r.status));
+let sel = null;
+const el = (t,a={},...c) => { const e = document.createElement(t); Object.assign(e,a); e.append(...c); return e; };
+const when = ts => ts ? new Date(ts*1000).toLocaleTimeString() : '';
+const cls = c => c.flag ? 'bad' : c.outcome==='rto_confirmed'||c.outcome==='closed_abuse' ? 'warn' : c.outcome ? 'ok' : '';
+async function metrics(){
+  const m = await api('/api/metrics'), box = document.getElementById('metrics'); box.replaceChildren();
+  [['Contacted',m.contacted],['Resolved',m.resolved],['Rescued',m.rescued],['Rescued %',m.rescued_pct+'%'],['RTO confirmed',m.rto_confirmed],
+   ['Needs ops',m.needs_ops],['Median time to resolve',m.median_minutes_to_resolve==null?'–':m.median_minutes_to_resolve+' min'],
+   ['₹ per rescued',m.cost_per_rescued_inr==null?'–':'₹'+m.cost_per_rescued_inr]].forEach(([l,v])=>box.append(el('div',{className:'k'},el('b',{textContent:v}),el('span',{textContent:l}))));
+}
+async function list(){
+  const q = new URLSearchParams({state:fs.value,reason:fr.value,flag:ff.value,q:fq.value});
+  const rows = await api('/api/conversations?'+q), box = document.getElementById('list'); box.replaceChildren();
+  rows.forEach(c => {
+    const r = el('div',{className:'row'+(c.id===sel?' sel':''),onclick:()=>{sel=c.id;list();open_();}},
+      el('div',{},el('b',{textContent:c.awb+' · '+(c.name||'')}),el('br'),el('small',{textContent:(c.last?c.last.text:'').slice(0,80)})),
+      el('div',{style:'text-align:right'},el('span',{className:'tag '+cls(c),textContent:c.flag||c.outcome||c.state}),el('br'),el('small',{textContent:c.reason.replace(/_/g,' ').toLowerCase()+(c.human?' · human':'')})));
+    box.append(r);
+  });
+  if(!rows.length) box.append(el('div',{style:'padding:16px;color:var(--mut)',textContent:'No conversations yet. Use + Demo NDR or POST /api/ingest.'}));
+}
+async function open_(){
+  if(!sel) return; const c = await api('/api/conversations/'+sel), d = document.getElementById('detail');
+  document.getElementById('empty').style.display='none'; d.style.display='block'; d.replaceChildren();
+  const btn = (t,f,k='') => el('button',{textContent:t,className:k,onclick:async()=>{await f();open_();list();metrics();}});
+  d.append(el('h2',{textContent:c.awb+' · '+(c.brand||'')+' · '+c.lang}),
+    el('div',{},el('span',{className:'tag '+cls(c),textContent:c.state+(c.outcome?' → '+c.outcome:'')}),' ',el('a',{href:'/chat/'+c.id,target:'_blank',textContent:'open customer chat'})),
+    el('div',{className:'bar'},
+      c.human ? btn('Release to agent',()=>api('/api/conversations/'+c.id+'/release',{method:'POST'}),'p') : btn('Take over',()=>api('/api/conversations/'+c.id+'/takeover',{method:'POST'}),'p'),
+      btn('Send reminder / tick',()=>api('/api/conversations/'+c.id+'/remind',{method:'POST'}))));
+  c.messages.forEach(m => d.append(el('div',{className:'msg '+m.role},el('small',{textContent:m.role+' · '+when(m.ts)}),m.text)));
+  if(c.pending) d.append(el('div',{className:'tag warn',textContent:'Awaiting customer confirmation: '+JSON.stringify(c.pending)}));
+  const inp = el('input',{placeholder: c.human?'Message the customer as ops…':'Take over to message the customer',disabled:!c.human});
+  d.append(el('div',{className:'send'},inp,el('button',{textContent:'Send',disabled:!c.human,onclick:async()=>{if(!inp.value.trim())return;await api('/api/conversations/'+c.id+'/message',{method:'POST',body:JSON.stringify({text:inp.value})});open_();}})));
+  const tl = el('div',{id:'tl'},el('b',{textContent:'Timeline (every event for this shipment)'}));
+  c.timeline.forEach(e => tl.append(el('div',{},when(e.ts)+' ',el('b',{textContent:e.kind}),' '+(e.detail.action||e.detail.reason||e.detail.status||e.detail.by||''))));
+  d.append(tl);
+}
+document.getElementById('demo').onclick = async () => {
+  const reason = prompt('Reason code', 'CUSTOMER_NOT_REACHABLE'); if(!reason) return;
+  const lang = prompt('Language (en / hi / ta, blank = unknown)', 'en') || null;
+  try{ const r = await api('/api/demo',{method:'POST',body:JSON.stringify({reason_code:reason,language:lang})}); sel = r.conversation_id; window.open(r.chat_url,'_blank'); }
+  catch(e){ alert('Could not create demo NDR (check TMS_API_KEY): '+e); }
+  list(); metrics();
+};
+document.getElementById('pull').onclick = async () => { try{ const r = await api('/api/ingest?limit=20',{method:'POST'}); alert('Started '+r.started+' conversations'); }catch(e){ alert('Ingest failed: '+e); } list(); metrics(); };
+[fs,fr,ff,fq].forEach(x => x.oninput = list);
+async function tick(){ try{ await Promise.all([metrics(),list()]); if(sel) await open_(); }catch(e){} }
+tick(); setInterval(tick, 4000);
+</script></body></html>

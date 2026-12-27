@@ -1,8 +1,12 @@
-.env
-tenant.json
-*.db
-*.sqlite*
 __pycache__/
+*.pyc
+data/app.db*
+.env
 .pytest_cache/
-.venv/
+
+*.db
+*.db-wal
+*.db-shm
+tenant.json
+.env
 pilot_pack/
