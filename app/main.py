@@ -72,7 +72,7 @@ def ingest(key, limit=None):
     return started
 
 
-@app.get("/healthz")
+@app.api_route("/healthz", methods=["GET", "HEAD"])
 def healthz():
     return {"ok": True, "eval_hooks": config.ENABLE_EVAL_HOOKS}
 
