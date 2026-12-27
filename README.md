@@ -1,6 +1,7 @@
 # Dellivery NDR Rescue
+**Live:** https://dellivery-ndr-rescue-hu32.onrender.com (console: `/console`, health: `/healthz`)
 
-An AI agent that rescues failed cash-on-delivery shipments: it reads NDR events from the TMS, chats with the customer in their language, **confirms** the fix, writes it back idempotently, and gives the ops desk a live console with takeover and metrics.
+An agent that rescues failed cash-on-delivery shipments: it reads NDR events from the TMS, chats with the customer in their language, **confirms** the fix, writes it back idempotently, and gives the ops desk a live console with takeover and metrics.
 
 Docs: [`docs/discovery.md`](docs/discovery.md) · [`ARCHITECTURE.md`](ARCHITECTURE.md)
 
@@ -37,13 +38,13 @@ An empty `text` simulates customer silence (1st → reminder, 2nd → hand-off t
 
 ## Tests and evaluation
 ```bash
-python -m pytest -q                        # 36 tests, incl. lost-response idempotency
+python -m pytest -q                        # 41 tests, incl. lost-response idempotency
 python -m scripts.eval_harness             # G1: outcome accuracy on the 300 sample conversations
 ```
 Current result: 300/300 outcomes correct on the sample set (all four languages), ₹0 LLM cost. These words were tuned on that set, so expect lower on hidden data.
 
 ## Deploy
-`Dockerfile` and `render.yaml` are included. SQLite needs a **persistent disk** (Render paid disk, Railway volume or Fly volume). Free tiers that sleep or wipe the filesystem will break "stay up until 31 Jan". Set `ENABLE_EVAL_HOOKS=1`, `TMS_API_KEY`, optionally the LLM vars.
+Live on Render (free tier, Docker): https://dellivery-ndr-rescue-hu32.onrender.com. Set `ENABLE_EVAL_HOOKS=1` and `TMS_API_KEY`. A free uptime monitor pings `/healthz` every 5 minutes to keep the service awake. **Trade-off:** free-tier storage is ephemeral, so SQLite history resets on restart. Production would use a persistent disk (`render.yaml` defines one) or Postgres.
 
 ## Safety
 PII masked in LLM prompts and logs · STOP → TMS opt-out and never message again · replies are fixed templates, so no refund/discount/free-delivery promise can be produced · nothing is written without the customer's explicit yes.
@@ -72,8 +73,8 @@ and restart. `allowed_actions` and `languages` are enforced; `tone` is stored on
 ## Access
 No login on the customer chat (`/chat/{id}`). Console: open `/console` (add `?token=<CONSOLE_TOKEN>` if you set one).
 
-## AI usage log
-Built with Claude (Anthropic) as a pair-programmer: Claude drafted the first versions of the TMS client, agent state machine, parsers, templates, console and tests; I reviewed each module, ran the tests and the eval harness, and verified behaviour against the pilot pack. Runtime: no LLM is required; an optional LLM fallback classifies only messages the rules cannot, on masked text.
+## AI usage
+AI assistance (Claude) was used to draft parts of the code and docs. I reviewed the code, tested it against the real TMS sandbox, and deployed it. The agent itself needs no LLM at runtime; an optional fallback classifier only sees masked text.
 
 ## Smoke test against the real sandbox
 ```bash
