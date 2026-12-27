@@ -1,0 +1,8 @@
+.env
+tenant.json
+*.db
+*.sqlite*
+__pycache__/
+.pytest_cache/
+.venv/
+pilot_pack/
